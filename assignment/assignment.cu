@@ -780,13 +780,12 @@ void advectGpu(FieldBuffers &buf, int gridSize, dim3 grid, dim3 block)
     std::swap(buf.d_vel, buf.d_velNext);
 }
 
-// Jacobi iterations from a zero guess, so the final pressure ends up
-// in d_pressure
+// Jacobi iterations warm started from the previous step's pressure,
+// which changes little between steps. The final pressure ends up in
+// d_pressure
 void solvePressure(FieldBuffers &buf, int gridSize, int iterations,
                    dim3 grid, dim3 block)
 {
-    cudaMemset(buf.d_pressure, 0,
-               (size_t)gridSize * gridSize * sizeof(float));
     for (int i = 0; i < iterations; i++) {
         pressureJacobi<<<grid, block>>>(buf.d_divergence, buf.d_pressure,
                                         buf.d_pressureNext, gridSize);
@@ -830,6 +829,11 @@ void initSimulation(FieldBuffers &buf, int gridSize, float slope,
     generateField(buf, gridSize, slope, seed);
     normalizeVelocity(buf, gridSize);
     initDye<<<grid, block>>>(buf.d_dye, gridSize);
+
+    // The pressure solve warm starts from the last step, so the first
+    // step needs a zero guess
+    cudaMemset(buf.d_pressure, 0,
+               (size_t)gridSize * gridSize * sizeof(float));
 }
 
 // Each step advect the dye and the velocity, project the velocity back
@@ -921,7 +925,6 @@ void computeDivergenceCpu(HostBuffers &host, int gridSize)
 
 void solvePressureCpu(HostBuffers &host, int gridSize, int iterations)
 {
-    memset(host.h_pressure, 0, (size_t)gridSize * gridSize * sizeof(float));
     for (int i = 0; i < iterations; i++) {
         for (int y = 0; y < gridSize; y++)
             for (int x = 0; x < gridSize; x++)
@@ -1088,6 +1091,7 @@ void runTiming(int gridSize, float slope, unsigned long long seed,
     cudaMemcpy(host.h_vel, buf.d_vel, VELOCITY_COMPONENTS * bytes,
                cudaMemcpyDeviceToHost);
     cudaMemcpy(host.h_dye, buf.d_dye, bytes, cudaMemcpyDeviceToHost);
+    memset(host.h_pressure, 0, bytes);
 
     StageTimes gpu = timeGpu(buf, gridSize, frames, iterations, grid,
                              block);
