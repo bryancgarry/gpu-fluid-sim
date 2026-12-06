@@ -14,7 +14,12 @@
  * then runs on the CPU from the same starting state, to time each
  * stage on both sides and check the GPU result.
  *
- * Usage: ./assignment.exe [gridSize] [slope] [seed] [frames] [iterations]
+ * Usage: ./assignment.exe [gridSize] [slope] [seed] [frames] [iterations] [mode]
+ *
+ * Modes:
+ *   video:  write fluid.mp4 and report divergence
+ *   timing: GPU vs CPU timing and correctness check
+ *   all:    both (default)
  */
 
 #include <stdio.h>
@@ -45,6 +50,7 @@
 #define DEFAULT_SEED      42ULL
 #define DEFAULT_FRAMES    300
 #define DEFAULT_ITERATIONS 40   // pressure solve Jacobi iterations per step
+#define DEFAULT_MODE      "all"
 #define MIN_GRID_SIZE     32    // leaves room for the slope fit range
 
 // Threads per block for custom kernels
@@ -1112,16 +1118,23 @@ int main(int argc, char **argv)
 
     int frames = (argc > 4) ? atoi(argv[4]) : DEFAULT_FRAMES;
     int iterations = (argc > 5) ? atoi(argv[5]) : DEFAULT_ITERATIONS;
+    const char *mode = (argc > 6) ? argv[6] : DEFAULT_MODE;
 
     if (gridSize < MIN_GRID_SIZE || slope >= 0.0f || frames < 1
-        || iterations < 1) {
+        || iterations < 1 || (strcmp(mode, "video") != 0
+                              && strcmp(mode, "timing") != 0
+                              && strcmp(mode, "all") != 0)) {
         fprintf(stderr, "Usage: %s [gridSize (>= %d)] [slope (< 0)] "
-                "[seed] [frames (>= 1)] [iterations (>= 1)]\n",
+                "[seed] [frames (>= 1)] [iterations (>= 1)] "
+                "[mode (video | timing | all)]\n",
                 argv[0], MIN_GRID_SIZE);
         return EXIT_FAILURE;
     }
 
-    runSimulation(gridSize, slope, seed, frames, iterations);
-    runTiming(gridSize, slope, seed, frames, iterations);
+    // "all" runs both, so each check only skips the other single mode
+    if (strcmp(mode, "timing") != 0)
+        runSimulation(gridSize, slope, seed, frames, iterations);
+    if (strcmp(mode, "video") != 0)
+        runTiming(gridSize, slope, seed, frames, iterations);
     return 0;
 }
