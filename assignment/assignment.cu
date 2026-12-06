@@ -1,22 +1,20 @@
 /*
- * Module 9 Assignment: CUDA Advanced Libraries
+ * GPU Fluid Simulation: EN605.617 Course Project
  *
- * Generates a 2D turbulent velocity field, meant to be used to
- * initialize fluid simulations, then checks that the result has 
- * the energy spectrum it was asked for.
+ * A 2D incompressible fluid simulation on a periodic grid. The starting
+ * velocity is a random turbulent field (built with cuRAND and cuFFT,
+ * from the Module 9 assignment), and stripes of dye are carried
+ * through it. Each step:
  *
- *   cuRAND: fills a stream function's spectrum with Gaussian noise
- *   cuFFT:  transforms the shaped spectrum into a real velocity field,
- *           then back again for analysis
- *   Thrust: works directly on cuFFT's output to measure the energy
- *           spectrum and verify the physics
+ *   Advect:  semi-Lagrangian advection of the dye and the velocity
+ *   Project: Jacobi pressure solve, then subtract the pressure
+ *            gradient so the velocity stays divergence-free
  *
- * Three checks are run on every field:
- *   Spectrum slope: the fitted slope of E(k) should match the target
- *   Parseval:       energy summed in real space and in frequency space
- *                   should agree
- *   Divergence:     the field is built from a stream function, so it
- *                   should be have no divergence
+ * Every frame is piped to ffmpeg to make fluid.mp4. The same solver
+ * then runs on the CPU from the same starting state, to time each
+ * stage on both sides and check the GPU result.
+ *
+ * Usage: ./assignment.exe [gridSize] [slope] [seed] [frames] [iterations]
  */
 
 #include <stdio.h>
