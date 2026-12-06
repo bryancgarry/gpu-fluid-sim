@@ -22,7 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 #include <utility>
+#include <chrono>
 #include <cufft.h>
 #include <curand.h>
 #include <thrust/device_vector.h>
@@ -43,6 +45,8 @@
 #define DEFAULT_GRID_SIZE 512
 #define DEFAULT_SLOPE     (-5.0f / 3.0f) // Kolmogorov spectrum
 #define DEFAULT_SEED      42ULL
+#define DEFAULT_FRAMES    300
+#define DEFAULT_ITERATIONS 40   // pressure solve Jacobi iterations per step
 #define MIN_GRID_SIZE     32    // leaves room for the slope fit range
 
 // Threads per block for custom kernels
@@ -61,6 +65,7 @@
 #define SLOPE_TOLERANCE      0.1
 #define ENERGY_TOLERANCE     1e-3
 #define DIVERGENCE_TOLERANCE 1e-4
+#define DYE_TOLERANCE        1e-4  // max GPU vs CPU dye difference
 
 // Output image params
 #define OUTPUT_FORMAT     "speed_%d_%.2f_%llu.pgm"
@@ -73,12 +78,10 @@
 #define COMMAND_LENGTH    256
 
 // Simulation settings
-#define NUM_FRAMES        300
 #define TIME_STEP         1.0f
 #define MAX_SPEED         2.0f  // fastest cell moves this many cells per step
 #define DYE_BANDS         8     // even, so the stripes wrap cleanly
 #define DIVERGENCE_INTERVAL 30  // frames between divergence reports
-#define JACOBI_ITERATIONS 40    // pressure solve iterations per step
 
 struct FieldBuffers {
     cufftComplex *d_psiHat; // random stream function spectrum
@@ -91,6 +94,25 @@ struct FieldBuffers {
     float *d_speed;         // speed for the output image
     float *d_dye;           // dye density at the current step
     float *d_dyeNext;       // advect output, swapped with d_dye
+};
+
+// Host copies of the solver fields for the CPU version
+struct HostBuffers {
+    float *h_vel;           // u and v fields, back to back
+    float *h_velNext;       // advected u and v, swapped with h_vel
+    float *h_divergence;    // velocity divergence, pressure solve input
+    float *h_pressure;      // pressure at the current Jacobi iteration
+    float *h_pressureNext;  // Jacobi output, swapped with h_pressure
+    float *h_dye;           // dye density at the current step
+    float *h_dyeNext;       // advect output, swapped with h_dye
+};
+
+// Accumulated time spent in each solver stage over a run
+struct StageTimes {
+    double advectMs;
+    double divergenceMs;
+    double pressureMs;
+    double gradientMs;
 };
 
 struct RunResults {
@@ -185,10 +207,24 @@ __global__ void initDye(float *dye, int gridSize)
     dye[y * gridSize + x] = (y * DYE_BANDS / gridSize) % 2;
 }
 
+/* ------------------------------------------------------------------ */
+/* Solver cell updates                                                */
+/* ------------------------------------------------------------------ */
+
+// Each solver step is written once as a per-cell function. The GPU
+// kernels call them with one thread per cell and the CPU solver calls
+// them in plain loops, so both sides do exactly the same math.
+
+// Periodic neighbor index, offset cells away along one axis
+__host__ __device__ int wrap(int i, int offset, int gridSize)
+{
+    return (i + offset + gridSize) % gridSize;
+}
+
 // Bilinear sample of the field at a fractional cell position. The
 // domain is periodic, so positions off one edge wrap to the other
-__device__ float sampleWrapped(const float *field, int gridSize,
-                               float x, float y)
+__host__ __device__ float sampleWrapped(const float *field, int gridSize,
+                                        float x, float y)
 {
     float fx = floorf(x);
     float fy = floorf(y);
@@ -197,8 +233,8 @@ __device__ float sampleWrapped(const float *field, int gridSize,
 
     int x0 = ((int)fx % gridSize + gridSize) % gridSize;
     int y0 = ((int)fy % gridSize + gridSize) % gridSize;
-    int x1 = (x0 + 1) % gridSize;
-    int y1 = (y0 + 1) % gridSize;
+    int x1 = wrap(x0, 1, gridSize);
+    int y1 = wrap(y0, 1, gridSize);
 
     const float *row0 = field + y0 * gridSize;
     const float *row1 = field + y1 * gridSize;
@@ -207,8 +243,66 @@ __device__ float sampleWrapped(const float *field, int gridSize,
     return top * (1.0f - ty) + bottom * ty;
 }
 
-// Advection calculation, each cell traces backward along the velocity
-// field and takes the dye from where it came from
+// Advection calculation, the cell traces backward along the velocity
+// field and takes the value from where it came from
+__host__ __device__ float advectCell(const float *src, const float *vel,
+                                     int gridSize, int x, int y)
+{
+    int cellCount = gridSize * gridSize;
+    int idx = y * gridSize + x;
+    return sampleWrapped(src, gridSize,
+                         x - TIME_STEP * vel[idx],
+                         y - TIME_STEP * vel[idx + cellCount]);
+}
+
+// Central difference divergence du/dx + dv/dy
+__host__ __device__ float divergenceCell(const float *vel, int gridSize,
+                                         int x, int y)
+{
+    const float *v = vel + gridSize * gridSize;
+    return 0.5f * (vel[y * gridSize + wrap(x, 1, gridSize)]
+                 - vel[y * gridSize + wrap(x, -1, gridSize)]
+                 + v[wrap(y, 1, gridSize) * gridSize + x]
+                 - v[wrap(y, -1, gridSize) * gridSize + x]);
+}
+
+// Jacobi iteration of the pressure Poisson equation, laplacian(p) = div.
+// The laplacian is built from the same central differences used for the
+// divergence and the gradient, which reach two cells out. That keeps the
+// projection consistent, so the measured divergence keeps dropping as
+// iterations are added instead of stalling.
+__host__ __device__ float pressureCell(const float *divergence,
+                                       const float *guess, int gridSize,
+                                       int x, int y)
+{
+    float neighbors = guess[y * gridSize + wrap(x, -2, gridSize)]
+                    + guess[y * gridSize + wrap(x, 2, gridSize)]
+                    + guess[wrap(y, -2, gridSize) * gridSize + x]
+                    + guess[wrap(y, 2, gridSize) * gridSize + x];
+
+    return 0.25f * neighbors - divergence[y * gridSize + x];
+}
+
+// Subtract the pressure gradient from the cell's velocity, which removes
+// its divergent part. Only this cell is written, so it can run in place
+__host__ __device__ void subtractGradientCell(float *vel,
+                                              const float *pressure,
+                                              int gridSize, int x, int y)
+{
+    int cellCount = gridSize * gridSize;
+    int idx = y * gridSize + x;
+
+    vel[idx] -= 0.5f * (pressure[y * gridSize + wrap(x, 1, gridSize)]
+                      - pressure[y * gridSize + wrap(x, -1, gridSize)]);
+    vel[idx + cellCount] -=
+        0.5f * (pressure[wrap(y, 1, gridSize) * gridSize + x]
+              - pressure[wrap(y, -1, gridSize) * gridSize + x]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Solver kernels                                                     */
+/* ------------------------------------------------------------------ */
+
 __global__ void advect(const float *src, float *dst, const float *vel,
                        int gridSize)
 {
@@ -217,14 +311,9 @@ __global__ void advect(const float *src, float *dst, const float *vel,
     if (x >= gridSize || y >= gridSize)
         return;
 
-    int cellCount = gridSize * gridSize;
-    int idx = y * gridSize + x;
-    dst[idx] = sampleWrapped(src, gridSize,
-                             x - TIME_STEP * vel[idx],
-                             y - TIME_STEP * vel[idx + cellCount]);
+    dst[y * gridSize + x] = advectCell(src, vel, gridSize, x, y);
 }
 
-// Central difference divergence du/dx + dv/dy, wrapping at the edges
 __global__ void computeDivergence(const float *vel, float *divergence,
                                   int gridSize)
 {
@@ -233,23 +322,9 @@ __global__ void computeDivergence(const float *vel, float *divergence,
     if (x >= gridSize || y >= gridSize)
         return;
 
-    int cellCount = gridSize * gridSize;
-    int left  = (x + gridSize - 1) % gridSize;
-    int right = (x + 1) % gridSize;
-    int up    = (y + gridSize - 1) % gridSize;
-    int down  = (y + 1) % gridSize;
-    const float *v = vel + cellCount;
-
-    divergence[y * gridSize + x] =
-        0.5f * (vel[y * gridSize + right] - vel[y * gridSize + left]
-              + v[down * gridSize + x] - v[up * gridSize + x]);
+    divergence[y * gridSize + x] = divergenceCell(vel, gridSize, x, y);
 }
 
-// Jacobi iteration of the pressure Poisson equation, laplacian(p) = div.
-// The laplacian is built from the same central differences used for the
-// divergence and the gradient, which reach two cells out. That keeps the
-// projection consistent, so the measured divergence keeps dropping as
-// iterations are added instead of stalling. Wraps at the edges.
 __global__ void pressureJacobi(const float *divergence,
                                const float *guess, float *result,
                                int gridSize)
@@ -259,23 +334,10 @@ __global__ void pressureJacobi(const float *divergence,
     if (x >= gridSize || y >= gridSize)
         return;
 
-    int left  = (x + gridSize - 2) % gridSize;
-    int right = (x + 2) % gridSize;
-    int up    = (y + gridSize - 2) % gridSize;
-    int down  = (y + 2) % gridSize;
-
-    float neighbors = guess[y * gridSize + left]
-                    + guess[y * gridSize + right]
-                    + guess[up * gridSize + x]
-                    + guess[down * gridSize + x];
-
     result[y * gridSize + x] =
-        0.25f * neighbors - divergence[y * gridSize + x];
+        pressureCell(divergence, guess, gridSize, x, y);
 }
 
-// Subtract the pressure gradient from the velocity, which removes its
-// divergent part. Each thread only writes its own cell, so this can
-// run in place
 __global__ void subtractGradient(float *vel, const float *pressure,
                                  int gridSize)
 {
@@ -284,17 +346,7 @@ __global__ void subtractGradient(float *vel, const float *pressure,
     if (x >= gridSize || y >= gridSize)
         return;
 
-    int cellCount = gridSize * gridSize;
-    int idx   = y * gridSize + x;
-    int left  = (x + gridSize - 1) % gridSize;
-    int right = (x + 1) % gridSize;
-    int up    = (y + gridSize - 1) % gridSize;
-    int down  = (y + 1) % gridSize;
-
-    vel[idx] -= 0.5f * (pressure[y * gridSize + right]
-                      - pressure[y * gridSize + left]);
-    vel[idx + cellCount] -= 0.5f * (pressure[down * gridSize + x]
-                                  - pressure[up * gridSize + x]);
+    subtractGradientCell(vel, pressure, gridSize, x, y);
 }
 
 /* ------------------------------------------------------------------ */
@@ -712,14 +764,30 @@ void normalizeVelocity(FieldBuffers &buf, int gridSize)
                       Scale{MAX_SPEED / maxSpeed});
 }
 
+// Dye, u and v are all traced back through the same velocity field,
+// so the new velocity is only swapped in afterward
+void advectGpu(FieldBuffers &buf, int gridSize, dim3 grid, dim3 block)
+{
+    int cellCount = gridSize * gridSize;
+    advect<<<grid, block>>>(buf.d_dye, buf.d_dyeNext, buf.d_vel,
+                            gridSize);
+    advect<<<grid, block>>>(buf.d_vel, buf.d_velNext, buf.d_vel,
+                            gridSize);
+    advect<<<grid, block>>>(buf.d_vel + cellCount,
+                            buf.d_velNext + cellCount, buf.d_vel,
+                            gridSize);
+    std::swap(buf.d_dye, buf.d_dyeNext);
+    std::swap(buf.d_vel, buf.d_velNext);
+}
+
 // Jacobi iterations from a zero guess, so the final pressure ends up
 // in d_pressure
-void solvePressure(FieldBuffers &buf, int gridSize, dim3 grid,
-                   dim3 block)
+void solvePressure(FieldBuffers &buf, int gridSize, int iterations,
+                   dim3 grid, dim3 block)
 {
     cudaMemset(buf.d_pressure, 0,
                (size_t)gridSize * gridSize * sizeof(float));
-    for (int i = 0; i < JACOBI_ITERATIONS; i++) {
+    for (int i = 0; i < iterations; i++) {
         pressureJacobi<<<grid, block>>>(buf.d_divergence, buf.d_pressure,
                                         buf.d_pressureNext, gridSize);
         std::swap(buf.d_pressure, buf.d_pressureNext);
@@ -728,11 +796,12 @@ void solvePressure(FieldBuffers &buf, int gridSize, dim3 grid,
 
 // Pressure projection: divergence, pressure solve, then subtract the
 // pressure gradient so the velocity is divergence-free again
-void project(FieldBuffers &buf, int gridSize, dim3 grid, dim3 block)
+void project(FieldBuffers &buf, int gridSize, int iterations, dim3 grid,
+             dim3 block)
 {
     computeDivergence<<<grid, block>>>(buf.d_vel, buf.d_divergence,
                                        gridSize);
-    solvePressure(buf, gridSize, grid, block);
+    solvePressure(buf, gridSize, iterations, grid, block);
     subtractGradient<<<grid, block>>>(buf.d_vel, buf.d_pressure,
                                       gridSize);
 }
@@ -752,49 +821,281 @@ double rmsDivergence(FieldBuffers &buf, int gridSize, dim3 grid,
                 / cellCount);
 }
 
-// Generate the starting turbulent field, then each step advect the dye
-// and the velocity, project the velocity back to divergence-free, and
-// pipe the dye frame to ffmpeg
-void runSimulation(int gridSize, float slope, unsigned long long seed)
+// Starting state shared by the video run and the timing run: the
+// normalized turbulent velocity field and the dye stripes
+void initSimulation(FieldBuffers &buf, int gridSize, float slope,
+                    unsigned long long seed, dim3 grid, dim3 block)
 {
-    FieldBuffers buf;
     allocateBuffers(buf, gridSize);
     generateField(buf, gridSize, slope, seed);
     normalizeVelocity(buf, gridSize);
+    initDye<<<grid, block>>>(buf.d_dye, gridSize);
+}
 
+// Each step advect the dye and the velocity, project the velocity back
+// to divergence-free, and pipe the dye frame to ffmpeg
+void runSimulation(int gridSize, float slope, unsigned long long seed,
+                   int frames, int iterations)
+{
+    FieldBuffers buf;
     dim3 block(BLOCK_DIM, BLOCK_DIM);
     dim3 grid((gridSize + BLOCK_DIM - 1) / BLOCK_DIM,
               (gridSize + BLOCK_DIM - 1) / BLOCK_DIM);
-    initDye<<<grid, block>>>(buf.d_dye, gridSize);
+    initSimulation(buf, gridSize, slope, seed, grid, block);
 
-    int cellCount = gridSize * gridSize;
     FILE *video = openVideo(gridSize);
-    for (int frame = 0; frame < NUM_FRAMES; frame++) {
+    for (int frame = 0; frame < frames; frame++) {
         writeFieldPixels(buf.d_dye, gridSize, video);
-
-        // Dye, u and v are all traced back through the same velocity
-        // field, so the new velocity is only swapped in afterward
-        advect<<<grid, block>>>(buf.d_dye, buf.d_dyeNext, buf.d_vel,
-                                gridSize);
-        advect<<<grid, block>>>(buf.d_vel, buf.d_velNext, buf.d_vel,
-                                gridSize);
-        advect<<<grid, block>>>(buf.d_vel + cellCount,
-                                buf.d_velNext + cellCount, buf.d_vel,
-                                gridSize);
-        std::swap(buf.d_dye, buf.d_dyeNext);
-        std::swap(buf.d_vel, buf.d_velNext);
+        advectGpu(buf, gridSize, grid, block);
 
         if (frame % DIVERGENCE_INTERVAL == 0)
             printf("  Frame %4d | RMS divergence before %9.2e",
                    frame, rmsDivergence(buf, gridSize, grid, block));
-        project(buf, gridSize, grid, block);
+        project(buf, gridSize, iterations, grid, block);
         if (frame % DIVERGENCE_INTERVAL == 0)
             printf(" | after %9.2e\n",
                    rmsDivergence(buf, gridSize, grid, block));
     }
     pclose(video);
-    printf("Wrote %d frames to %s\n", NUM_FRAMES, VIDEO_FILE);
+    printf("Wrote %d frames to %s\n\n", frames, VIDEO_FILE);
 
+    freeBuffers(buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* CPU solver                                                         */
+/* ------------------------------------------------------------------ */
+
+void allocateHostBuffers(HostBuffers &host, int gridSize)
+{
+    size_t bytes = (size_t)gridSize * gridSize * sizeof(float);
+
+    host.h_vel = (float *)malloc(VELOCITY_COMPONENTS * bytes);
+    host.h_velNext = (float *)malloc(VELOCITY_COMPONENTS * bytes);
+    host.h_divergence = (float *)malloc(bytes);
+    host.h_pressure = (float *)malloc(bytes);
+    host.h_pressureNext = (float *)malloc(bytes);
+    host.h_dye = (float *)malloc(bytes);
+    host.h_dyeNext = (float *)malloc(bytes);
+}
+
+void freeHostBuffers(HostBuffers &host)
+{
+    free(host.h_vel);
+    free(host.h_velNext);
+    free(host.h_divergence);
+    free(host.h_pressure);
+    free(host.h_pressureNext);
+    free(host.h_dye);
+    free(host.h_dyeNext);
+}
+
+// CPU version of advectGpu
+void advectCpu(HostBuffers &host, int gridSize)
+{
+    int cellCount = gridSize * gridSize;
+    for (int y = 0; y < gridSize; y++) {
+        for (int x = 0; x < gridSize; x++) {
+            int idx = y * gridSize + x;
+            host.h_dyeNext[idx] =
+                advectCell(host.h_dye, host.h_vel, gridSize, x, y);
+            host.h_velNext[idx] =
+                advectCell(host.h_vel, host.h_vel, gridSize, x, y);
+            host.h_velNext[idx + cellCount] =
+                advectCell(host.h_vel + cellCount, host.h_vel,
+                           gridSize, x, y);
+        }
+    }
+    std::swap(host.h_dye, host.h_dyeNext);
+    std::swap(host.h_vel, host.h_velNext);
+}
+
+// CPU versions of the three projection stages
+void computeDivergenceCpu(HostBuffers &host, int gridSize)
+{
+    for (int y = 0; y < gridSize; y++)
+        for (int x = 0; x < gridSize; x++)
+            host.h_divergence[y * gridSize + x] =
+                divergenceCell(host.h_vel, gridSize, x, y);
+}
+
+void solvePressureCpu(HostBuffers &host, int gridSize, int iterations)
+{
+    memset(host.h_pressure, 0, (size_t)gridSize * gridSize * sizeof(float));
+    for (int i = 0; i < iterations; i++) {
+        for (int y = 0; y < gridSize; y++)
+            for (int x = 0; x < gridSize; x++)
+                host.h_pressureNext[y * gridSize + x] =
+                    pressureCell(host.h_divergence, host.h_pressure,
+                                 gridSize, x, y);
+        std::swap(host.h_pressure, host.h_pressureNext);
+    }
+}
+
+void subtractGradientCpu(HostBuffers &host, int gridSize)
+{
+    for (int y = 0; y < gridSize; y++)
+        for (int x = 0; x < gridSize; x++)
+            subtractGradientCell(host.h_vel, host.h_pressure, gridSize,
+                                 x, y);
+}
+
+/* ------------------------------------------------------------------ */
+/* Timing                                                             */
+/* ------------------------------------------------------------------ */
+
+// Largest absolute difference between the GPU and CPU dye fields
+float maxDifference(const float *d_dye, const float *h_dye, int gridSize)
+{
+    int cellCount = gridSize * gridSize;
+    float *h_gpuDye = (float *)malloc(cellCount * sizeof(float));
+    cudaMemcpy(h_gpuDye, d_dye, cellCount * sizeof(float),
+               cudaMemcpyDeviceToHost);
+
+    float maxDiff = 0.0f;
+    for (int i = 0; i < cellCount; i++)
+        maxDiff = fmaxf(maxDiff, fabsf(h_gpuDye[i] - h_dye[i]));
+
+    free(h_gpuDye);
+    return maxDiff;
+}
+
+double totalMs(const StageTimes &times)
+{
+    return times.advectMs + times.divergenceMs + times.pressureMs
+         + times.gradientMs;
+}
+
+double elapsedMs(std::chrono::steady_clock::time_point start,
+                 std::chrono::steady_clock::time_point end)
+{
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+double eventMs(cudaEvent_t start, cudaEvent_t end)
+{
+    float ms;
+    cudaEventElapsedTime(&ms, start, end);
+    return ms;
+}
+
+// GPU steps with an event between each stage. The stage events are
+// read back once per frame, after the last one completes
+StageTimes timeGpu(FieldBuffers &buf, int gridSize, int frames,
+                   int iterations, dim3 grid, dim3 block)
+{
+    StageTimes times = {};
+    cudaEvent_t events[5];
+    for (int i = 0; i < 5; i++)
+        cudaEventCreate(&events[i]);
+
+    for (int frame = 0; frame < frames; frame++) {
+        cudaEventRecord(events[0]);
+        advectGpu(buf, gridSize, grid, block);
+        cudaEventRecord(events[1]);
+        computeDivergence<<<grid, block>>>(buf.d_vel, buf.d_divergence,
+                                           gridSize);
+        cudaEventRecord(events[2]);
+        solvePressure(buf, gridSize, iterations, grid, block);
+        cudaEventRecord(events[3]);
+        subtractGradient<<<grid, block>>>(buf.d_vel, buf.d_pressure,
+                                          gridSize);
+        cudaEventRecord(events[4]);
+        cudaEventSynchronize(events[4]);
+
+        times.advectMs     += eventMs(events[0], events[1]);
+        times.divergenceMs += eventMs(events[1], events[2]);
+        times.pressureMs   += eventMs(events[2], events[3]);
+        times.gradientMs   += eventMs(events[3], events[4]);
+    }
+
+    for (int i = 0; i < 5; i++)
+        cudaEventDestroy(events[i]);
+    return times;
+}
+
+// CPU steps with a clock reading between each stage
+StageTimes timeCpu(HostBuffers &host, int gridSize, int frames,
+                   int iterations)
+{
+    StageTimes times = {};
+    for (int frame = 0; frame < frames; frame++) {
+        auto t0 = std::chrono::steady_clock::now();
+        advectCpu(host, gridSize);
+        auto t1 = std::chrono::steady_clock::now();
+        computeDivergenceCpu(host, gridSize);
+        auto t2 = std::chrono::steady_clock::now();
+        solvePressureCpu(host, gridSize, iterations);
+        auto t3 = std::chrono::steady_clock::now();
+        subtractGradientCpu(host, gridSize);
+        auto t4 = std::chrono::steady_clock::now();
+
+        times.advectMs     += elapsedMs(t0, t1);
+        times.divergenceMs += elapsedMs(t1, t2);
+        times.pressureMs   += elapsedMs(t2, t3);
+        times.gradientMs   += elapsedMs(t3, t4);
+    }
+    return times;
+}
+
+// One row of the timing table: per-frame times, speedup, and the share
+// of each side's total time the stage takes
+void printStage(const char *name, double gpuMs, double cpuMs,
+                double gpuTotal, double cpuTotal, int frames)
+{
+    printf("  %-15s %10.3f %12.3f %9.1fx %8.1f%% %8.1f%%\n", name,
+           gpuMs / frames, cpuMs / frames, cpuMs / gpuMs,
+           100.0 * gpuMs / gpuTotal, 100.0 * cpuMs / cpuTotal);
+}
+
+void reportTiming(const StageTimes &gpu, const StageTimes &cpu,
+                  int gridSize, int frames, int iterations, float maxDiff)
+{
+    double gpuTotal = totalMs(gpu);
+    double cpuTotal = totalMs(cpu);
+
+    printf("Timing (ms/frame): grid %d x %d | %d frames | "
+           "%d Jacobi iterations\n", gridSize, gridSize, frames, iterations);
+    printf("  %-15s %10s %12s %10s %9s %9s\n", "Stage",
+           "GPU", "CPU", "Speedup", "GPU %", "CPU %");
+    printStage("Advect", gpu.advectMs, cpu.advectMs,
+               gpuTotal, cpuTotal, frames);
+    printStage("Divergence", gpu.divergenceMs, cpu.divergenceMs,
+               gpuTotal, cpuTotal, frames);
+    printStage("Pressure solve", gpu.pressureMs, cpu.pressureMs,
+               gpuTotal, cpuTotal, frames);
+    printStage("Gradient", gpu.gradientMs, cpu.gradientMs,
+               gpuTotal, cpuTotal, frames);
+    printStage("Total", gpuTotal, cpuTotal, gpuTotal, cpuTotal, frames);
+    printf("  Max dye diff  : %9.2e   %s\n", maxDiff,
+           passFail(maxDiff < DYE_TOLERANCE));
+}
+
+// Run the same steps on the GPU and CPU from the same starting state,
+// with no output inside the timed loops, then compare the final dye
+void runTiming(int gridSize, float slope, unsigned long long seed,
+               int frames, int iterations)
+{
+    FieldBuffers buf;
+    HostBuffers host;
+    dim3 block(BLOCK_DIM, BLOCK_DIM);
+    dim3 grid((gridSize + BLOCK_DIM - 1) / BLOCK_DIM,
+              (gridSize + BLOCK_DIM - 1) / BLOCK_DIM);
+    initSimulation(buf, gridSize, slope, seed, grid, block);
+
+    size_t bytes = (size_t)gridSize * gridSize * sizeof(float);
+    allocateHostBuffers(host, gridSize);
+    cudaMemcpy(host.h_vel, buf.d_vel, VELOCITY_COMPONENTS * bytes,
+               cudaMemcpyDeviceToHost);
+    cudaMemcpy(host.h_dye, buf.d_dye, bytes, cudaMemcpyDeviceToHost);
+
+    StageTimes gpu = timeGpu(buf, gridSize, frames, iterations, grid,
+                             block);
+    StageTimes cpu = timeCpu(host, gridSize, frames, iterations);
+    reportTiming(gpu, cpu, gridSize, frames, iterations,
+                 maxDifference(buf.d_dye, host.h_dye, gridSize));
+
+    freeHostBuffers(host);
     freeBuffers(buf);
 }
 
@@ -807,12 +1108,18 @@ int main(int argc, char **argv)
     unsigned long long seed =
         (argc > 3) ? strtoull(argv[3], NULL, 10) : DEFAULT_SEED;
 
-    if (gridSize < MIN_GRID_SIZE || slope >= 0.0f) {
+    int frames = (argc > 4) ? atoi(argv[4]) : DEFAULT_FRAMES;
+    int iterations = (argc > 5) ? atoi(argv[5]) : DEFAULT_ITERATIONS;
+
+    if (gridSize < MIN_GRID_SIZE || slope >= 0.0f || frames < 1
+        || iterations < 1) {
         fprintf(stderr, "Usage: %s [gridSize (>= %d)] [slope (< 0)] "
-                "[seed]\n", argv[0], MIN_GRID_SIZE);
+                "[seed] [frames (>= 1)] [iterations (>= 1)]\n",
+                argv[0], MIN_GRID_SIZE);
         return EXIT_FAILURE;
     }
 
-    runSimulation(gridSize, slope, seed);
+    runSimulation(gridSize, slope, seed, frames, iterations);
+    runTiming(gridSize, slope, seed, frames, iterations);
     return 0;
 }
