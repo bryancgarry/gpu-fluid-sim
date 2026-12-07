@@ -14,12 +14,17 @@
  * then runs on the CPU from the same starting state, to time each
  * stage on both sides and check the GPU result.
  *
- * Usage: ./assignment.exe [gridSize] [slope] [seed] [frames] [iterations] [mode]
+ * Usage: ./assignment.exe [gridSize] [slope] [seed] [frames]
+ *                         [iterations] [mode]
  *
  * Modes:
  *   video:  write fluid.mp4 and report divergence
  *   timing: GPU vs CPU timing and correctness check
- *   all:    both (default)
+ *   all:    video and timing (default)
+ *   live:   run in an SDL2 window until it's closed or Escape is
+ *           pressed, with orbiting emitters feeding in orange, cyan
+ *           and magenta dye. Only available when built with SDL2
+ *           installed; frames is ignored
  */
 
 #include <stdio.h>
@@ -43,6 +48,13 @@
 #include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
+
+// The Makefile defines USE_SDL only when SDL2 is installed, so the
+// project still builds without it, just without the live mode
+#ifdef USE_SDL
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#endif
 
 // Default parameters
 #define DEFAULT_GRID_SIZE 512
@@ -86,6 +98,22 @@
 #define MAX_SPEED         2.0f  // fastest cell moves this many cells per step
 #define DYE_BANDS         8     // even, so the stripes wrap cleanly
 #define DIVERGENCE_INTERVAL 30  // frames between divergence reports
+
+// Live window
+#define LIVE_WINDOW_SIZE  768   // pixels, the grid is scaled to fit
+#define LIVE_TITLE        "GPU Fluid Simulation"
+#define COLOR_CHANNELS    3     // live dye is red, green and blue fields
+#define COLOR_FADE        0.995f // fraction of the dye kept each step
+
+// Live mode emitters, which orbit the center and shoot colored jets
+#define NUM_EMITTERS      3
+#define EMITTER_RADIUS    0.02f // splat size, fraction of the grid
+#define EMITTER_ORBIT     0.3f  // distance from center, fraction of the grid
+#define EMITTER_SPIN      0.005f // radians the emitters orbit per step
+#define EMITTER_TILT      0.5f  // radians the jets aim off center
+#define EMITTER_STRENGTH  0.08f // dye added per step at an emitter's center
+#define EMITTER_FORCE     0.05f // velocity added per step at the center
+#define PI                3.14159265f
 
 struct FieldBuffers {
     cufftComplex *d_psiHat; // random stream function spectrum
@@ -768,20 +796,28 @@ void normalizeVelocity(FieldBuffers &buf, int gridSize)
                       Scale{MAX_SPEED / maxSpeed});
 }
 
-// Dye, u and v are all traced back through the same velocity field,
-// so the new velocity is only swapped in afterward
-void advectGpu(FieldBuffers &buf, int gridSize, dim3 grid, dim3 block)
+// u and v are both traced back through the same velocity field, so the
+// new velocity is only swapped in afterward. Anything else carried by
+// the flow has to be advected before this, while d_vel is still the
+// old velocity
+void advectVelocity(FieldBuffers &buf, int gridSize, dim3 grid,
+                    dim3 block)
 {
     int cellCount = gridSize * gridSize;
-    advect<<<grid, block>>>(buf.d_dye, buf.d_dyeNext, buf.d_vel,
-                            gridSize);
     advect<<<grid, block>>>(buf.d_vel, buf.d_velNext, buf.d_vel,
                             gridSize);
     advect<<<grid, block>>>(buf.d_vel + cellCount,
                             buf.d_velNext + cellCount, buf.d_vel,
                             gridSize);
-    std::swap(buf.d_dye, buf.d_dyeNext);
     std::swap(buf.d_vel, buf.d_velNext);
+}
+
+void advectGpu(FieldBuffers &buf, int gridSize, dim3 grid, dim3 block)
+{
+    advect<<<grid, block>>>(buf.d_dye, buf.d_dyeNext, buf.d_vel,
+                            gridSize);
+    advectVelocity(buf, gridSize, grid, block);
+    std::swap(buf.d_dye, buf.d_dyeNext);
 }
 
 // Jacobi iterations warm started from the previous step's pressure,
@@ -1107,6 +1143,241 @@ void runTiming(int gridSize, float slope, unsigned long long seed,
     freeBuffers(buf);
 }
 
+/* ------------------------------------------------------------------ */
+/* Live mode                                                          */
+/* ------------------------------------------------------------------ */
+
+#ifdef USE_SDL
+
+// An emitter adds a Gaussian splat of colored dye and velocity each step
+struct Emitter {
+    float x, y;    // center, in grid cells
+    float r, g, b; // dye added per step at the center
+    float u, v;    // velocity added per step at the center
+};
+
+// Live dye colors: orange, cyan, magenta
+__host__ __device__ float3 paletteColor(int i)
+{
+    switch (i % 3) {
+    case 0:  return make_float3(1.0f, 0.5f, 0.0f);
+    case 1:  return make_float3(0.0f, 1.0f, 1.0f);
+    default: return make_float3(1.0f, 0.0f, 1.0f);
+    }
+}
+
+struct LiveBuffers {
+    float *d_colors;     // r, g and b dye fields, back to back
+    float *d_colorsNext; // advect output, swapped with d_colors
+    uchar4 *d_pixels;    // window pixels
+    uchar4 *h_pixels;    // pinned host copy for SDL
+};
+
+// Add the emitter's Gaussian splat of dye and velocity. Distances wrap,
+// so a splat near one edge continues across the other
+__global__ void emit(float *colors, float *vel, int gridSize, Emitter e)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= gridSize || y >= gridSize)
+        return;
+
+    int cellCount = gridSize * gridSize;
+    int idx = y * gridSize + x;
+    float dx = x - e.x;
+    float dy = y - e.y;
+    dx -= gridSize * roundf(dx / gridSize);
+    dy -= gridSize * roundf(dy / gridSize);
+    float radius = EMITTER_RADIUS * gridSize;
+    float w = expf(-(dx * dx + dy * dy) / (2.0f * radius * radius));
+
+    colors[idx] += e.r * w;
+    colors[idx + cellCount] += e.g * w;
+    colors[idx + 2 * cellCount] += e.b * w;
+    vel[idx] += e.u * w;
+    vel[idx + cellCount] += e.v * w;
+}
+
+__device__ unsigned char toByte(float value)
+{
+    return (unsigned char)(GRAY_MAX * fminf(fmaxf(value, 0.0f), 1.0f));
+}
+
+// RGB dye fields to opaque window pixels, saturating at 1
+__global__ void colorsToRgba(const float *colors, uchar4 *pixels,
+                             int cellCount)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= cellCount)
+        return;
+
+    pixels[idx] = make_uchar4(toByte(colors[idx]),
+                              toByte(colors[idx + cellCount]),
+                              toByte(colors[idx + 2 * cellCount]), 255);
+}
+
+// Emitter i's position and jet for this step. The three emitters sit
+// evenly around a circle that slowly turns, and each jet aims inward,
+// tilted off center so the jets swirl past each other
+Emitter makeEmitter(int i, int frame, int gridSize)
+{
+    float angle = 2.0f * PI * i / NUM_EMITTERS + EMITTER_SPIN * frame;
+    float jet = angle + PI + EMITTER_TILT;
+    float center = 0.5f * gridSize;
+    float orbit = EMITTER_ORBIT * gridSize;
+    float3 color = paletteColor(i);
+
+    return {center + orbit * cosf(angle), center + orbit * sinf(angle),
+            EMITTER_STRENGTH * color.x, EMITTER_STRENGTH * color.y,
+            EMITTER_STRENGTH * color.z,
+            EMITTER_FORCE * cosf(jet), EMITTER_FORCE * sinf(jet)};
+}
+
+void allocateLiveBuffers(LiveBuffers &live, int gridSize)
+{
+    size_t cellCount = (size_t)gridSize * gridSize;
+    cudaMalloc(&live.d_colors, COLOR_CHANNELS * cellCount * sizeof(float));
+    cudaMalloc(&live.d_colorsNext,
+               COLOR_CHANNELS * cellCount * sizeof(float));
+    cudaMalloc(&live.d_pixels, cellCount * sizeof(uchar4));
+    cudaMallocHost(&live.h_pixels, cellCount * sizeof(uchar4));
+}
+
+void freeLiveBuffers(LiveBuffers &live)
+{
+    cudaFree(live.d_colors);
+    cudaFree(live.d_colorsNext);
+    cudaFree(live.d_pixels);
+    cudaFreeHost(live.h_pixels);
+}
+
+// Each color channel is traced back through the current velocity, so
+// this runs before advectVelocity swaps in the new one
+void advectColors(LiveBuffers &live, const float *d_vel, int gridSize,
+                  dim3 grid, dim3 block)
+{
+    int cellCount = gridSize * gridSize;
+    for (int c = 0; c < COLOR_CHANNELS; c++)
+        advect<<<grid, block>>>(live.d_colors + c * cellCount,
+                                live.d_colorsNext + c * cellCount, d_vel,
+                                gridSize);
+    std::swap(live.d_colors, live.d_colorsNext);
+}
+
+// Fade all the dye a little each step, so old mixed dye clears out and
+// the emitters' fresh jets stay vivid
+void fadeColors(LiveBuffers &live, int gridSize)
+{
+    thrust::device_ptr<float> colors(live.d_colors);
+    thrust::transform(colors,
+                      colors + COLOR_CHANNELS * gridSize * gridSize,
+                      colors, Scale{COLOR_FADE});
+}
+
+// Convert the dye to pixels on the GPU, copy them to the host, and draw
+// them as a texture SDL scales up to the window
+void drawFrame(LiveBuffers &live, int gridSize, SDL_Renderer *renderer,
+               SDL_Texture *texture)
+{
+    int cellCount = gridSize * gridSize;
+    int blocks = (cellCount + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    colorsToRgba<<<blocks, BLOCK_SIZE>>>(live.d_colors, live.d_pixels,
+                                         cellCount);
+    cudaMemcpy(live.h_pixels, live.d_pixels, cellCount * sizeof(uchar4),
+               cudaMemcpyDeviceToHost);
+
+    SDL_UpdateTexture(texture, NULL, live.h_pixels,
+                      gridSize * sizeof(uchar4));
+    SDL_RenderClear(renderer);
+    SDL_RenderCopy(renderer, texture, NULL, NULL);
+    SDL_RenderPresent(renderer);
+}
+
+// Drain the SDL event queue. Returns false once the window is closed
+// or Escape is pressed
+bool handleEvents()
+{
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_QUIT)
+            return false;
+        if (event.type == SDL_KEYDOWN
+            && event.key.keysym.sym == SDLK_ESCAPE)
+            return false;
+    }
+    return true;
+}
+
+// One solver step per displayed frame, with colored dye fed in by the
+// orbiting emitters and slowly faded out. Vsync paces the loop
+int runLive(int gridSize, float slope, unsigned long long seed,
+            int iterations)
+{
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return EXIT_FAILURE;
+    }
+    SDL_Window *window = SDL_CreateWindow(LIVE_TITLE,
+                                          SDL_WINDOWPOS_CENTERED,
+                                          SDL_WINDOWPOS_CENTERED,
+                                          LIVE_WINDOW_SIZE,
+                                          LIVE_WINDOW_SIZE, 0);
+    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1,
+                                                SDL_RENDERER_PRESENTVSYNC);
+    SDL_Texture *texture = SDL_CreateTexture(renderer,
+                                             SDL_PIXELFORMAT_RGBA32,
+                                             SDL_TEXTUREACCESS_STREAMING,
+                                             gridSize, gridSize);
+    if (!texture) {
+        fprintf(stderr, "SDL window setup failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return EXIT_FAILURE;
+    }
+
+    FieldBuffers buf;
+    LiveBuffers live;
+    dim3 block(BLOCK_DIM, BLOCK_DIM);
+    dim3 grid((gridSize + BLOCK_DIM - 1) / BLOCK_DIM,
+              (gridSize + BLOCK_DIM - 1) / BLOCK_DIM);
+    initSimulation(buf, gridSize, slope, seed, grid, block);
+    allocateLiveBuffers(live, gridSize);
+
+    // Start with no dye, the emitters fill the window in
+    cudaMemset(live.d_colors, 0,
+               COLOR_CHANNELS * (size_t)gridSize * gridSize * sizeof(float));
+
+    for (int frame = 0; handleEvents(); frame++) {
+        for (int i = 0; i < NUM_EMITTERS; i++)
+            emit<<<grid, block>>>(live.d_colors, buf.d_vel, gridSize,
+                                  makeEmitter(i, frame, gridSize));
+        advectColors(live, buf.d_vel, gridSize, grid, block);
+        advectVelocity(buf, gridSize, grid, block);
+        project(buf, gridSize, iterations, grid, block);
+        fadeColors(live, gridSize);
+        drawFrame(live, gridSize, renderer, texture);
+    }
+
+    freeLiveBuffers(live);
+    freeBuffers(buf);
+    SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return EXIT_SUCCESS;
+}
+
+#else
+
+int runLive(int gridSize, float slope, unsigned long long seed,
+            int iterations)
+{
+    fprintf(stderr, "Live mode needs SDL2. Install libsdl2-dev and "
+            "rebuild.\n");
+    return EXIT_FAILURE;
+}
+
+#endif
+
 int main(int argc, char **argv)
 {
     int gridSize = (argc > 1) ? atoi(argv[1]) : DEFAULT_GRID_SIZE;
@@ -1123,13 +1394,17 @@ int main(int argc, char **argv)
     if (gridSize < MIN_GRID_SIZE || slope >= 0.0f || frames < 1
         || iterations < 1 || (strcmp(mode, "video") != 0
                               && strcmp(mode, "timing") != 0
-                              && strcmp(mode, "all") != 0)) {
+                              && strcmp(mode, "all") != 0
+                              && strcmp(mode, "live") != 0)) {
         fprintf(stderr, "Usage: %s [gridSize (>= %d)] [slope (< 0)] "
                 "[seed] [frames (>= 1)] [iterations (>= 1)] "
-                "[mode (video | timing | all)]\n",
+                "[mode (video | timing | all | live)]\n",
                 argv[0], MIN_GRID_SIZE);
         return EXIT_FAILURE;
     }
+
+    if (strcmp(mode, "live") == 0)
+        return runLive(gridSize, slope, seed, iterations);
 
     // "all" runs both, so each check only skips the other single mode
     if (strcmp(mode, "timing") != 0)
