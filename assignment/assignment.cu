@@ -1,30 +1,29 @@
 /*
- * GPU Fluid Simulation: EN605.617 Course Project
+ * EN605.617 Final Project: GPU Fluid Simulation
  *
- * A 2D incompressible fluid simulation on a periodic grid. The starting
- * velocity is a random turbulent field (built with cuRAND and cuFFT,
- * from the Module 9 assignment), and stripes of dye are carried
- * through it. Each step:
- *
- *   Advect:  semi-Lagrangian advection of the dye and the velocity
- *   Project: Jacobi pressure solve, then subtract the pressure
- *            gradient so the velocity stays divergence-free
- *
- * Every frame is piped to ffmpeg to make fluid.mp4. The same solver
- * then runs on the CPU from the same starting state, to time each
- * stage on both sides and check the GPU result.
+ * A 2D grid fluid simulation on a periodic domain. It starts from the
+ * turbulent velocity field I built in Module 9 (cuRAND + cuFFT) and
+ * carries dye around it. Each step:
+ *   Advect:  semi-Lagrangian advection of the dye and velocity
+ *   Project: Jacobi pressure solve, warm started from the last step,
+ *            then subtract the pressure gradient so the velocity
+ *            stays divergence-free
  *
  * Usage: ./assignment.exe [gridSize] [slope] [seed] [frames]
  *                         [iterations] [mode]
  *
  * Modes:
- *   video:  write fluid.mp4 and report divergence
- *   timing: GPU vs CPU timing and correctness check
+ *   video:  pipe every frame to ffmpeg to make fluid.mp4 and report
+ *           the divergence before and after projection
+ *   timing: time each stage on the GPU (global and shared-memory
+ *           Jacobi) and CPU from the same starting state, then check
+ *           both GPU results against the CPU
  *   all:    video and timing (default)
  *   live:   run in an SDL2 window until it's closed or Escape is
- *           pressed, with orbiting emitters feeding in orange, cyan
- *           and magenta dye. Only available when built with SDL2
- *           installed; frames is ignored
+ *           pressed. Drag the mouse to stir in dye, 1-9 pick its
+ *           color, E toggles the orbiting emitters, Space pauses,
+ *           R resets. Only built when SDL2 is installed, frames is
+ *           ignored
  */
 
 #include <stdio.h>
@@ -38,16 +37,10 @@
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 #include <thrust/device_ptr.h>
-#include <thrust/execution_policy.h>
 #include <thrust/transform.h>
 #include <thrust/transform_reduce.h>
-#include <thrust/sort.h>
-#include <thrust/reduce.h>
 #include <thrust/extrema.h>
-#include <thrust/copy.h>
 #include <thrust/functional.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/discard_iterator.h>
 
 // The Makefile defines USE_SDL only when SDL2 is installed, so the
 // project still builds without it, just without the live mode
@@ -63,29 +56,23 @@
 #define DEFAULT_FRAMES    300
 #define DEFAULT_ITERATIONS 40   // pressure solve Jacobi iterations per step
 #define DEFAULT_MODE      "all"
-#define MIN_GRID_SIZE     32    // leaves room for the slope fit range
+#define MIN_GRID_SIZE     32
 
 // Threads per block for custom kernels
 #define BLOCK_SIZE        256
 #define BLOCK_DIM         16    // 16 x 16 blocks for 2D grid kernels
 
+// Shared-memory Jacobi tile: a block's cells plus a 2 cell halo
+#define HALO              2
+#define TILE_DIM          (BLOCK_DIM + 2 * HALO)
+
 // u and v are transformed together in one batched cuFFT call
 #define VELOCITY_COMPONENTS 2
 
-// Wavenumber range used to fit the measured spectrum slope. Very low
-// k has too few modes per ring to average out the randomness.
-#define FIT_K_MIN         4
-#define FIT_K_MAX(n)      ((n) / 4)
+// Pass/fail tolerance for the max GPU vs CPU dye difference
+#define DYE_TOLERANCE     1e-4
 
-// Pass/fail tolerances for the three checks
-#define SLOPE_TOLERANCE      0.1
-#define ENERGY_TOLERANCE     1e-3
-#define DIVERGENCE_TOLERANCE 1e-4
-#define DYE_TOLERANCE        1e-4  // max GPU vs CPU dye difference
-
-// Output image params
-#define OUTPUT_FORMAT     "speed_%d_%.2f_%llu.pgm"
-#define FILENAME_LENGTH   64
+// 8-bit gray level output
 #define GRAY_MAX          255.0f
 
 // Video output, frames are piped straight into ffmpeg
@@ -113,6 +100,12 @@
 #define EMITTER_TILT      0.5f  // radians the jets aim off center
 #define EMITTER_STRENGTH  0.08f // dye added per step at an emitter's center
 #define EMITTER_FORCE     0.05f // velocity added per step at the center
+
+// Mouse emitter, active while the left button is held
+#define MOUSE_STRENGTH    0.15f // dye added per step at the cursor
+#define MOUSE_FORCE       0.15f  // fraction of the drag speed added per step
+#define NUM_COLORS        9     // colors for the 1-9 keys
+#define TITLE_LENGTH      128
 #define PI                3.14159265f
 
 struct FieldBuffers {
@@ -123,7 +116,7 @@ struct FieldBuffers {
     float *d_divergence;    // velocity divergence, pressure solve input
     float *d_pressure;      // pressure at the current Jacobi iteration
     float *d_pressureNext;  // Jacobi output, swapped with d_pressure
-    float *d_speed;         // speed for the output image
+    float *d_speed;         // speed, used to normalize the velocity
     float *d_dye;           // dye density at the current step
     float *d_dyeNext;       // advect output, swapped with d_dye
 };
@@ -147,13 +140,8 @@ struct StageTimes {
     double gradientMs;
 };
 
-struct RunResults {
-    float measuredSlope;    // fitted log-log slope of E(k)
-    double energyRatio;     // frequency / real space energy (Parseval)
-    double divergence;      // relative divergence, should be ~0
-    float generateMs;       // cuRAND + shaping + inverse cuFFT
-    float analyzeMs;        // forward cuFFT + Thrust analysis
-};
+// Either Jacobi kernel, so the pressure solve can run with both
+typedef void (*JacobiKernel)(const float *, const float *, float *, int);
 
 /* ------------------------------------------------------------------ */
 /* Device helpers                                                     */
@@ -168,13 +156,6 @@ __host__ __device__ void modeWavenumbers(int idx, int gridSize,
     int row = idx / halfWidth;
     kx = idx % halfWidth;
     ky = (row <= gridSize / 2) ? row : row - gridSize;
-}
-
-// R2C only stores kx >= 0, so kx > 0 modes also stand in for their
-// mirrored -kx partners and count twice in any sum over modes
-__host__ __device__ float modeWeight(float kx)
-{
-    return (kx > 0.0f) ? 2.0f : 1.0f;
 }
 
 /* ------------------------------------------------------------------ */
@@ -212,8 +193,7 @@ __global__ void shapeSpectrum(const cufftComplex *psiHat,
     velHat[idx + modeCount] = make_cuComplex( kx * b, -kx * a);
 }
 
-// Speed sqrt(u^2 + v^2) at each cell. Speed follows the energy
-// spectrum, so the large eddies stand out in the output image.
+// Speed sqrt(u^2 + v^2) at each cell
 __global__ void computeSpeed(const float *vel, float *speed,
                              int gridSize)
 {
@@ -243,9 +223,8 @@ __global__ void initDye(float *dye, int gridSize)
 /* Solver cell updates                                                */
 /* ------------------------------------------------------------------ */
 
-// Each solver step is written once as a per-cell function. The GPU
-// kernels call them with one thread per cell and the CPU solver calls
-// them in plain loops, so both sides do exactly the same math.
+// Per-cell versions of each solver step. The GPU kernels and the CPU
+// loops both call these, so both sides do the same math
 
 // Periodic neighbor index, offset cells away along one axis
 __host__ __device__ int wrap(int i, int offset, int gridSize)
@@ -298,11 +277,9 @@ __host__ __device__ float divergenceCell(const float *vel, int gridSize,
                  - v[wrap(y, -1, gridSize) * gridSize + x]);
 }
 
-// Jacobi iteration of the pressure Poisson equation, laplacian(p) = div.
-// The laplacian is built from the same central differences used for the
-// divergence and the gradient, which reach two cells out. That keeps the
-// projection consistent, so the measured divergence keeps dropping as
-// iterations are added instead of stalling.
+// Jacobi iteration of the pressure equation, laplacian(p) = div. The
+// neighbors are 2 cells out to match the central differences used for
+// the divergence and gradient, otherwise the divergence stalls
 __host__ __device__ float pressureCell(const float *divergence,
                                        const float *guess, int gridSize,
                                        int x, int y)
@@ -370,6 +347,39 @@ __global__ void pressureJacobi(const float *divergence,
         pressureCell(divergence, guess, gridSize, x, y);
 }
 
+// Same update as pressureJacobi, but each block loads its tile plus a
+// 2 cell halo into shared memory first. Measured slower than the global
+// version, see solvePressure
+__global__ void pressureJacobiShared(const float *divergence,
+                                     const float *guess, float *result,
+                                     int gridSize)
+{
+    __shared__ float tile[TILE_DIM][TILE_DIM];
+    int originX = blockIdx.x * BLOCK_DIM - HALO;
+    int originY = blockIdx.y * BLOCK_DIM - HALO;
+
+    // Tile is bigger than the block, so threads stride over it and
+    // wrap at the edges
+    for (int ty = threadIdx.y; ty < TILE_DIM; ty += BLOCK_DIM)
+        for (int tx = threadIdx.x; tx < TILE_DIM; tx += BLOCK_DIM)
+            tile[ty][tx] = guess[wrap(originY + ty, 0, gridSize) * gridSize
+                                 + wrap(originX + tx, 0, gridSize)];
+    __syncthreads();
+
+    int x = blockIdx.x * BLOCK_DIM + threadIdx.x;
+    int y = blockIdx.y * BLOCK_DIM + threadIdx.y;
+    if (x >= gridSize || y >= gridSize)
+        return;
+
+    int tx = threadIdx.x + HALO;
+    int ty = threadIdx.y + HALO;
+    float neighbors = tile[ty][tx - 2] + tile[ty][tx + 2]
+                    + tile[ty - 2][tx] + tile[ty + 2][tx];
+
+    result[y * gridSize + x] =
+        0.25f * neighbors - divergence[y * gridSize + x];
+}
+
 __global__ void subtractGradient(float *vel, const float *pressure,
                                  int gridSize)
 {
@@ -384,67 +394,6 @@ __global__ void subtractGradient(float *vel, const float *pressure,
 /* ------------------------------------------------------------------ */
 /* Thrust functors                                                    */
 /* ------------------------------------------------------------------ */
-
-// Wavenumber ring a spectral mode falls in (rounded to the nearest k)
-struct ModeBin {
-    int gridSize;
-
-    __host__ __device__ int operator()(int idx) const
-    {
-        float kx, ky;
-        modeWavenumbers(idx, gridSize, kx, ky);
-        return (int)roundf(sqrtf(kx * kx + ky * ky));
-    }
-};
-
-// Kinetic energy |uHat|^2 + |vHat|^2 of one mode, read straight from
-// cuFFT's output buffer
-struct ModeEnergy {
-    const cufftComplex *velHat;
-    int gridSize;
-
-    __host__ __device__ float operator()(int idx) const
-    {
-        int modeCount = gridSize * (gridSize / 2 + 1);
-        cufftComplex u = velHat[idx];
-        cufftComplex v = velHat[idx + modeCount];
-        float kx, ky;
-        modeWavenumbers(idx, gridSize, kx, ky);
-        return modeWeight(kx)
-             * (u.x * u.x + u.y * u.y + v.x * v.x + v.y * v.y);
-    }
-};
-
-// |kx*uHat + ky*vHat|^2, the spectral divergence of one mode
-struct ModeDivergence {
-    const cufftComplex *velHat;
-    int gridSize;
-
-    __host__ __device__ float operator()(int idx) const
-    {
-        int modeCount = gridSize * (gridSize / 2 + 1);
-        cufftComplex u = velHat[idx];
-        cufftComplex v = velHat[idx + modeCount];
-        float kx, ky;
-        modeWavenumbers(idx, gridSize, kx, ky);
-        float re = kx * u.x + ky * v.x;
-        float im = kx * u.y + ky * v.y;
-        return modeWeight(kx) * (re * re + im * im);
-    }
-};
-
-// k^2 times the mode's energy, the scale the divergence is compared to
-struct ModeGradient {
-    const cufftComplex *velHat;
-    int gridSize;
-
-    __host__ __device__ float operator()(int idx) const
-    {
-        float kx, ky;
-        modeWavenumbers(idx, gridSize, kx, ky);
-        return (kx * kx + ky * ky) * ModeEnergy{velHat, gridSize}(idx);
-    }
-};
 
 struct Square {
     __host__ __device__ float operator()(float x) const
@@ -490,19 +439,16 @@ void generateRandomSpectrum(cufftComplex *d_psiHat, int modeCount,
     curandDestroyGenerator(gen);
 }
 
-// Batched 2D plan covering both velocity components. The distance
-// between u and v depends on which side of the transform is complex
-cufftHandle makeVelocityPlan(int gridSize, cufftType type)
+// Batched 2D inverse plan covering both velocity components
+cufftHandle makeVelocityPlan(int gridSize)
 {
     int dims[2] = {gridSize, gridSize};
     int modeCount = gridSize * (gridSize / 2 + 1);
     int cellCount = gridSize * gridSize;
-    int inDist  = (type == CUFFT_R2C) ? cellCount : modeCount;
-    int outDist = (type == CUFFT_R2C) ? modeCount : cellCount;
 
     cufftHandle plan;
-    cufftPlanMany(&plan, 2, dims, NULL, 1, inDist, NULL, 1, outDist,
-                  type, VELOCITY_COMPONENTS);
+    cufftPlanMany(&plan, 2, dims, NULL, 1, modeCount, NULL, 1, cellCount,
+                  CUFFT_C2R, VELOCITY_COMPONENTS);
     return plan;
 }
 
@@ -511,73 +457,9 @@ cufftHandle makeVelocityPlan(int gridSize, cufftType type)
 void spectrumToVelocity(cufftComplex *d_velHat, float *d_vel,
                         int gridSize)
 {
-    cufftHandle plan = makeVelocityPlan(gridSize, CUFFT_C2R);
+    cufftHandle plan = makeVelocityPlan(gridSize);
     cufftExecC2R(plan, d_velHat, d_vel);
     cufftDestroy(plan);
-}
-
-// Forward transform the real velocity field back to spectra so the
-// result can be checked
-void velocityToSpectrum(float *d_vel, cufftComplex *d_velHat,
-                        int gridSize)
-{
-    cufftHandle plan = makeVelocityPlan(gridSize, CUFFT_R2C);
-    cufftExecR2C(plan, d_vel, d_velHat);
-    cufftDestroy(plan);
-}
-
-// Radially binned energy spectrum E(k), computed by Thrust directly
-// on cuFFT's output. Every integer ring from 0 up appears, so
-// h_spectrum[k] ends up holding the energy in ring k. Returns the
-// total energy over all modes.
-double measureSpectrum(const cufftComplex *d_velHat, int gridSize,
-                       float *h_spectrum)
-{
-    int modeCount = gridSize * (gridSize / 2 + 1);
-    thrust::counting_iterator<int> first(0);
-    thrust::device_vector<int> bins(modeCount);
-    thrust::device_vector<float> energy(modeCount);
-    thrust::device_vector<float> ringEnergy(gridSize);
-
-    thrust::transform(first, first + modeCount, bins.begin(),
-                      ModeBin{gridSize});
-    thrust::transform(first, first + modeCount, energy.begin(),
-                      ModeEnergy{d_velHat, gridSize});
-
-    // Group modes by ring, then sum each ring's energy
-    thrust::sort_by_key(bins.begin(), bins.end(), energy.begin());
-    auto ends = thrust::reduce_by_key(bins.begin(), bins.end(),
-                                      energy.begin(),
-                                      thrust::make_discard_iterator(),
-                                      ringEnergy.begin());
-    thrust::copy(ringEnergy.begin(), ends.second, h_spectrum);
-    return thrust::reduce(ringEnergy.begin(), ends.second, 0.0,
-                          thrust::plus<double>());
-}
-
-// Sum of u^2 + v^2 over the real space grid
-double realEnergy(const float *d_vel, int cellCount)
-{
-    thrust::device_ptr<const float> vel(d_vel);
-    return thrust::transform_reduce(vel,
-                                    vel + VELOCITY_COMPONENTS * cellCount,
-                                    Square(), 0.0, thrust::plus<double>());
-}
-
-// RMS spectral divergence relative to the RMS velocity gradient.
-// Exact zero in theory, so anything ~0 will pass
-double relativeDivergence(const cufftComplex *d_velHat, int gridSize)
-{
-    int modeCount = gridSize * (gridSize / 2 + 1);
-    thrust::counting_iterator<int> first(0);
-
-    double divergence = thrust::transform_reduce(
-        thrust::device, first, first + modeCount,
-        ModeDivergence{d_velHat, gridSize}, 0.0, thrust::plus<double>());
-    double gradient = thrust::transform_reduce(
-        thrust::device, first, first + modeCount,
-        ModeGradient{d_velHat, gridSize}, 0.0, thrust::plus<double>());
-    return sqrt(divergence / gradient);
 }
 
 /* ------------------------------------------------------------------ */
@@ -617,23 +499,6 @@ void freeBuffers(FieldBuffers &buf)
     cudaFree(buf.d_pressureNext);
 }
 
-// Least squares slope of log E(k) against log k over [kMin, kMax]
-float fitSlope(const float *spectrum, int kMin, int kMax)
-{
-    double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
-    int count = kMax - kMin + 1;
-
-    for (int k = kMin; k <= kMax; k++) {
-        double x = log((double)k);
-        double y = log((double)spectrum[k]);
-        sumX += x;
-        sumY += y;
-        sumXX += x * x;
-        sumXY += x * y;
-    }
-    return (count * sumXY - sumX * sumY) / (count * sumXX - sumX * sumX);
-}
-
 // cuRAND noise into spectral shaping into inverse cuFFT
 void generateField(FieldBuffers &buf, int gridSize, float slope,
                    unsigned long long seed)
@@ -645,26 +510,6 @@ void generateField(FieldBuffers &buf, int gridSize, float slope,
     shapeSpectrum<<<blocks, BLOCK_SIZE>>>(buf.d_psiHat, buf.d_velHat,
                                           gridSize, slope);
     spectrumToVelocity(buf.d_velHat, buf.d_vel, gridSize);
-}
-
-// Forward cuFFT, then Thrust runs the three checks on its output
-void analyzeField(FieldBuffers &buf, int gridSize, RunResults &results)
-{
-    int cellCount = gridSize * gridSize;
-    float *h_spectrum = (float *)malloc(gridSize * sizeof(float));
-
-    velocityToSpectrum(buf.d_vel, buf.d_velHat, gridSize);
-    double spectralEnergy = measureSpectrum(buf.d_velHat, gridSize,
-                                            h_spectrum);
-
-    // cuFFT is unnormalized, so Parseval's theorem picks up a
-    // factor of cellCount between the two sums
-    results.energyRatio = spectralEnergy
-                        / (cellCount * realEnergy(buf.d_vel, cellCount));
-    results.divergence = relativeDivergence(buf.d_velHat, gridSize);
-    results.measuredSlope = fitSlope(h_spectrum, FIT_K_MIN,
-                                     FIT_K_MAX(gridSize));
-    free(h_spectrum);
 }
 
 // Thrust finds the field's peak value and converts it to gray levels
@@ -684,26 +529,6 @@ void writeFieldPixels(float *d_field, int gridSize, FILE *out)
     fwrite(h_pixels.data(), 1, cellCount, out);
 }
 
-// Speed kernel, then write the speed field's pixels
-void writeSpeedPixels(FieldBuffers &buf, int gridSize, FILE *out)
-{
-    int cellCount = gridSize * gridSize;
-    int blocks = (cellCount + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    computeSpeed<<<blocks, BLOCK_SIZE>>>(buf.d_vel, buf.d_speed,
-                                         gridSize);
-    writeFieldPixels(buf.d_speed, gridSize, out);
-}
-
-// Binary PGM image of the speed field
-void writeSpeedImage(FieldBuffers &buf, int gridSize,
-                     const char *filename)
-{
-    FILE *file = fopen(filename, "wb");
-    fprintf(file, "P5\n%d %d\n255\n", gridSize, gridSize);
-    writeSpeedPixels(buf, gridSize, file);
-    fclose(file);
-}
-
 // Start ffmpeg reading raw 8-bit gray frames from stdin and
 // encoding them to an mp4
 FILE *openVideo(int gridSize)
@@ -719,63 +544,6 @@ FILE *openVideo(int gridSize)
 const char *passFail(bool passed)
 {
     return passed ? "PASS" : "FAIL";
-}
-
-// Report results
-void report(int gridSize, float slope, unsigned long long seed,
-            const RunResults &results, const char *filename)
-{
-    printf("Grid %d x %d | Target slope %.3f | Seed %llu\n",
-           gridSize, gridSize, slope, seed);
-    printf("  Generate (cuRAND + cuFFT) : %9.3f ms\n", results.generateMs);
-    printf("  Analyze  (cuFFT + Thrust) : %9.3f ms\n", results.analyzeMs);
-    printf("  Measured slope            : %9.3f   %s\n",
-           results.measuredSlope,
-           passFail(fabs(results.measuredSlope - slope) < SLOPE_TOLERANCE));
-    printf("  Parseval energy ratio     : %9.6f   %s\n",
-           results.energyRatio,
-           passFail(fabs(results.energyRatio - 1.0) < ENERGY_TOLERANCE));
-    printf("  Relative divergence       : %9.2e   %s\n",
-           results.divergence,
-           passFail(results.divergence < DIVERGENCE_TOLERANCE));
-    printf("  Speed image               : %s\n\n", filename);
-}
-
-// Warm up, time the generate and analyze stages, then report results
-void runPipeline(int gridSize, float slope, unsigned long long seed)
-{
-    FieldBuffers buf;
-    RunResults results;
-    allocateBuffers(buf, gridSize);
-
-    // Cut library startup cost before anything is timed
-    generateField(buf, gridSize, slope, seed);
-    analyzeField(buf, gridSize, results);
-
-    cudaEvent_t start, generated, analyzed;
-    cudaEventCreate(&start);
-    cudaEventCreate(&generated);
-    cudaEventCreate(&analyzed);
-
-    cudaEventRecord(start);
-    generateField(buf, gridSize, slope, seed);
-    cudaEventRecord(generated);
-    analyzeField(buf, gridSize, results);
-    cudaEventRecord(analyzed);
-    cudaEventSynchronize(analyzed);
-    cudaEventElapsedTime(&results.generateMs, start, generated);
-    cudaEventElapsedTime(&results.analyzeMs, generated, analyzed);
-
-    char filename[FILENAME_LENGTH];
-    snprintf(filename, FILENAME_LENGTH, OUTPUT_FORMAT,
-             gridSize, slope, seed);
-    writeSpeedImage(buf, gridSize, filename);
-    report(gridSize, slope, seed, results, filename);
-
-    cudaEventDestroy(start);
-    cudaEventDestroy(generated);
-    cudaEventDestroy(analyzed);
-    freeBuffers(buf);
 }
 
 // cuFFT's output is unnormalized, so the raw velocity scale depends on
@@ -796,10 +564,9 @@ void normalizeVelocity(FieldBuffers &buf, int gridSize)
                       Scale{MAX_SPEED / maxSpeed});
 }
 
-// u and v are both traced back through the same velocity field, so the
-// new velocity is only swapped in afterward. Anything else carried by
-// the flow has to be advected before this, while d_vel is still the
-// old velocity
+// u and v both trace back through the old velocity, so the swap
+// happens after. Anything else the flow carries has to be advected
+// before this
 void advectVelocity(FieldBuffers &buf, int gridSize, dim3 grid,
                     dim3 block)
 {
@@ -820,15 +587,16 @@ void advectGpu(FieldBuffers &buf, int gridSize, dim3 grid, dim3 block)
     std::swap(buf.d_dye, buf.d_dyeNext);
 }
 
-// Jacobi iterations warm started from the previous step's pressure,
-// which changes little between steps. The final pressure ends up in
-// d_pressure
+// Jacobi iterations warm started from the last step's pressure. The
+// global kernel is the default since it measured faster (it's already
+// near the memory bandwidth limit), timing runs both
 void solvePressure(FieldBuffers &buf, int gridSize, int iterations,
-                   dim3 grid, dim3 block)
+                   dim3 grid, dim3 block,
+                   JacobiKernel jacobi = pressureJacobi)
 {
     for (int i = 0; i < iterations; i++) {
-        pressureJacobi<<<grid, block>>>(buf.d_divergence, buf.d_pressure,
-                                        buf.d_pressureNext, gridSize);
+        jacobi<<<grid, block>>>(buf.d_divergence, buf.d_pressure,
+                                buf.d_pressureNext, gridSize);
         std::swap(buf.d_pressure, buf.d_pressureNext);
     }
 }
@@ -1025,7 +793,8 @@ double eventMs(cudaEvent_t start, cudaEvent_t end)
 // GPU steps with an event between each stage. The stage events are
 // read back once per frame, after the last one completes
 StageTimes timeGpu(FieldBuffers &buf, int gridSize, int frames,
-                   int iterations, dim3 grid, dim3 block)
+                   int iterations, dim3 grid, dim3 block,
+                   JacobiKernel jacobi)
 {
     StageTimes times = {};
     cudaEvent_t events[5];
@@ -1039,7 +808,7 @@ StageTimes timeGpu(FieldBuffers &buf, int gridSize, int frames,
         computeDivergence<<<grid, block>>>(buf.d_vel, buf.d_divergence,
                                            gridSize);
         cudaEventRecord(events[2]);
-        solvePressure(buf, gridSize, iterations, grid, block);
+        solvePressure(buf, gridSize, iterations, grid, block, jacobi);
         cudaEventRecord(events[3]);
         subtractGradient<<<grid, block>>>(buf.d_vel, buf.d_pressure,
                                           gridSize);
@@ -1081,50 +850,71 @@ StageTimes timeCpu(HostBuffers &host, int gridSize, int frames,
     return times;
 }
 
-// One row of the timing table: per-frame times, speedup, and the share
-// of each side's total time the stage takes
-void printStage(const char *name, double gpuMs, double cpuMs,
-                double gpuTotal, double cpuTotal, int frames)
+// One row of the timing table
+void printStage(const char *name, double gpuMs, double sharedMs,
+                double cpuMs, double gpuTotal, double sharedTotal,
+                int frames)
 {
-    printf("  %-15s %10.3f %12.3f %9.1fx %8.1f%% %8.1f%%\n", name,
-           gpuMs / frames, cpuMs / frames, cpuMs / gpuMs,
-           100.0 * gpuMs / gpuTotal, 100.0 * cpuMs / cpuTotal);
+    printf("  %-15s %9.3f %9.3f %11.3f %7.2fx %8.1fx %6.1f%% %7.1f%%\n",
+           name, gpuMs / frames, sharedMs / frames, cpuMs / frames,
+           gpuMs / sharedMs, cpuMs / sharedMs, 100.0 * gpuMs / gpuTotal,
+           100.0 * sharedMs / sharedTotal);
 }
 
-void reportTiming(const StageTimes &gpu, const StageTimes &cpu,
-                  int gridSize, int frames, int iterations, float maxDiff)
+void reportTiming(const StageTimes &gpu, const StageTimes &shared,
+                  const StageTimes &cpu, int gridSize, int frames,
+                  int iterations, float gpuDiff, float sharedDiff)
 {
     double gpuTotal = totalMs(gpu);
-    double cpuTotal = totalMs(cpu);
+    double sharedTotal = totalMs(shared);
 
     printf("Timing (ms/frame): grid %d x %d | %d frames | "
            "%d Jacobi iterations\n", gridSize, gridSize, frames, iterations);
-    printf("  %-15s %10s %12s %10s %9s %9s\n", "Stage",
-           "GPU", "CPU", "Speedup", "GPU %", "CPU %");
-    printStage("Advect", gpu.advectMs, cpu.advectMs,
-               gpuTotal, cpuTotal, frames);
-    printStage("Divergence", gpu.divergenceMs, cpu.divergenceMs,
-               gpuTotal, cpuTotal, frames);
-    printStage("Pressure solve", gpu.pressureMs, cpu.pressureMs,
-               gpuTotal, cpuTotal, frames);
-    printStage("Gradient", gpu.gradientMs, cpu.gradientMs,
-               gpuTotal, cpuTotal, frames);
-    printStage("Total", gpuTotal, cpuTotal, gpuTotal, cpuTotal, frames);
-    printf("  Max dye diff  : %9.2e   %s\n", maxDiff,
-           passFail(maxDiff < DYE_TOLERANCE));
+    printf("  GPU = global-memory Jacobi, Shared = shared-memory Jacobi, "
+           "Speedup = CPU / Shared\n");
+    printf("  %-15s %9s %9s %11s %8s %9s %7s %8s\n", "Stage", "GPU",
+           "Shared", "CPU", "Gain", "Speedup", "GPU %", "Shared %");
+    printStage("Advect", gpu.advectMs, shared.advectMs, cpu.advectMs,
+               gpuTotal, sharedTotal, frames);
+    printStage("Divergence", gpu.divergenceMs, shared.divergenceMs,
+               cpu.divergenceMs, gpuTotal, sharedTotal, frames);
+    printStage("Pressure solve", gpu.pressureMs, shared.pressureMs,
+               cpu.pressureMs, gpuTotal, sharedTotal, frames);
+    printStage("Gradient", gpu.gradientMs, shared.gradientMs,
+               cpu.gradientMs, gpuTotal, sharedTotal, frames);
+    printStage("Total", gpuTotal, sharedTotal, totalMs(cpu), gpuTotal,
+               sharedTotal, frames);
+    printf("  Max dye diff vs CPU : GPU %9.2e %s | Shared %9.2e %s\n",
+           gpuDiff, passFail(gpuDiff < DYE_TOLERANCE), sharedDiff,
+           passFail(sharedDiff < DYE_TOLERANCE));
 }
 
-// Run the same steps on the GPU and CPU from the same starting state,
-// with no output inside the timed loops, then compare the final dye
+// Second set of GPU buffers with the same starting velocity and dye,
+// so both Jacobi kernels time identical runs
+void copyStartState(FieldBuffers &dst, const FieldBuffers &src,
+                    int gridSize)
+{
+    size_t bytes = (size_t)gridSize * gridSize * sizeof(float);
+    allocateBuffers(dst, gridSize);
+    cudaMemcpy(dst.d_vel, src.d_vel, VELOCITY_COMPONENTS * bytes,
+               cudaMemcpyDeviceToDevice);
+    cudaMemcpy(dst.d_dye, src.d_dye, bytes, cudaMemcpyDeviceToDevice);
+    cudaMemset(dst.d_pressure, 0, bytes);
+}
+
+// Run both GPU Jacobi kernels and the CPU from the same starting
+// state, then check each GPU result's final dye against the CPU
 void runTiming(int gridSize, float slope, unsigned long long seed,
                int frames, int iterations)
 {
     FieldBuffers buf;
+    FieldBuffers sharedBuf;
     HostBuffers host;
     dim3 block(BLOCK_DIM, BLOCK_DIM);
     dim3 grid((gridSize + BLOCK_DIM - 1) / BLOCK_DIM,
               (gridSize + BLOCK_DIM - 1) / BLOCK_DIM);
     initSimulation(buf, gridSize, slope, seed, grid, block);
+    copyStartState(sharedBuf, buf, gridSize);
 
     size_t bytes = (size_t)gridSize * gridSize * sizeof(float);
     allocateHostBuffers(host, gridSize);
@@ -1134,13 +924,17 @@ void runTiming(int gridSize, float slope, unsigned long long seed,
     memset(host.h_pressure, 0, bytes);
 
     StageTimes gpu = timeGpu(buf, gridSize, frames, iterations, grid,
-                             block);
+                             block, pressureJacobi);
+    StageTimes shared = timeGpu(sharedBuf, gridSize, frames, iterations,
+                                grid, block, pressureJacobiShared);
     StageTimes cpu = timeCpu(host, gridSize, frames, iterations);
-    reportTiming(gpu, cpu, gridSize, frames, iterations,
-                 maxDifference(buf.d_dye, host.h_dye, gridSize));
+    reportTiming(gpu, shared, cpu, gridSize, frames, iterations,
+                 maxDifference(buf.d_dye, host.h_dye, gridSize),
+                 maxDifference(sharedBuf.d_dye, host.h_dye, gridSize));
 
     freeHostBuffers(host);
     freeBuffers(buf);
+    freeBuffers(sharedBuf);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1156,15 +950,27 @@ struct Emitter {
     float u, v;    // velocity added per step at the center
 };
 
-// Live dye colors: orange, cyan, magenta
-__host__ __device__ float3 paletteColor(int i)
-{
-    switch (i % 3) {
-    case 0:  return make_float3(1.0f, 0.5f, 0.0f);
-    case 1:  return make_float3(0.0f, 1.0f, 1.0f);
-    default: return make_float3(1.0f, 0.0f, 1.0f);
-    }
-}
+// Dye colors for the 1-9 keys. The orbiting emitters use the first three
+const float3 PALETTE[NUM_COLORS] = {
+    {1.0f, 0.5f, 0.0f}, {0.0f, 1.0f, 1.0f}, {1.0f, 0.0f, 1.0f},
+    {1.0f, 0.1f, 0.1f}, {0.1f, 1.0f, 0.2f}, {0.1f, 0.3f, 1.0f},
+    {1.0f, 1.0f, 0.0f}, {0.6f, 0.2f, 1.0f}, {1.0f, 1.0f, 1.0f}
+};
+const char *COLOR_NAMES[NUM_COLORS] = {
+    "orange", "cyan", "magenta", "red", "green", "blue", "yellow",
+    "purple", "white"
+};
+
+// Keyboard and mouse state, updated once per displayed frame
+struct LiveInput {
+    bool paused;
+    bool reset;          // R was pressed, handled by the main loop
+    bool emitters;       // orbiting emitters on, toggled with E
+    int colorIndex;      // mouse dye color, picked with the 1-9 keys
+    bool mouseDown;      // left button held
+    int mouseX, mouseY;  // cursor, in window pixels
+    int prevMouseX, prevMouseY;
+};
 
 struct LiveBuffers {
     float *d_colors;     // r, g and b dye fields, back to back
@@ -1216,21 +1022,35 @@ __global__ void colorsToRgba(const float *colors, uchar4 *pixels,
                               toByte(colors[idx + 2 * cellCount]), 255);
 }
 
-// Emitter i's position and jet for this step. The three emitters sit
-// evenly around a circle that slowly turns, and each jet aims inward,
-// tilted off center so the jets swirl past each other
+// Emitter i for this step. The three sit evenly around a slowly
+// turning circle, with jets aimed inward and tilted so they swirl past
+// each other
 Emitter makeEmitter(int i, int frame, int gridSize)
 {
     float angle = 2.0f * PI * i / NUM_EMITTERS + EMITTER_SPIN * frame;
     float jet = angle + PI + EMITTER_TILT;
     float center = 0.5f * gridSize;
     float orbit = EMITTER_ORBIT * gridSize;
-    float3 color = paletteColor(i);
+    float3 color = PALETTE[i];
 
     return {center + orbit * cosf(angle), center + orbit * sinf(angle),
             EMITTER_STRENGTH * color.x, EMITTER_STRENGTH * color.y,
             EMITTER_STRENGTH * color.z,
             EMITTER_FORCE * cosf(jet), EMITTER_FORCE * sinf(jet)};
+}
+
+// The mouse emitter sits under the cursor in the selected color and
+// pushes the fluid along the direction the mouse is dragged
+Emitter makeMouseEmitter(const LiveInput &input, int gridSize)
+{
+    float scale = (float)gridSize / LIVE_WINDOW_SIZE; // pixels to cells
+    float3 color = PALETTE[input.colorIndex];
+
+    return {input.mouseX * scale, input.mouseY * scale,
+            MOUSE_STRENGTH * color.x, MOUSE_STRENGTH * color.y,
+            MOUSE_STRENGTH * color.z,
+            MOUSE_FORCE * (input.mouseX - input.prevMouseX) * scale,
+            MOUSE_FORCE * (input.mouseY - input.prevMouseY) * scale};
 }
 
 void allocateLiveBuffers(LiveBuffers &live, int gridSize)
@@ -1293,23 +1113,81 @@ void drawFrame(LiveBuffers &live, int gridSize, SDL_Renderer *renderer,
     SDL_RenderPresent(renderer);
 }
 
-// Drain the SDL event queue. Returns false once the window is closed
-// or Escape is pressed
-bool handleEvents()
+void updateTitle(SDL_Window *window, const LiveInput &input)
+{
+    char title[TITLE_LENGTH];
+    snprintf(title, TITLE_LENGTH, "%s | color %d: %s%s%s", LIVE_TITLE,
+             input.colorIndex + 1, COLOR_NAMES[input.colorIndex],
+             input.emitters ? " | emitters on" : "",
+             input.paused ? " | paused" : "");
+    SDL_SetWindowTitle(window, title);
+}
+
+// Drain the SDL event queue and read the mouse. Returns false once the
+// window is closed or Escape is pressed
+bool handleEvents(LiveInput &input, SDL_Window *window)
 {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         if (event.type == SDL_QUIT)
             return false;
-        if (event.type == SDL_KEYDOWN
-            && event.key.keysym.sym == SDLK_ESCAPE)
+        if (event.type != SDL_KEYDOWN || event.key.repeat)
+            continue;
+
+        SDL_Keycode key = event.key.keysym.sym;
+        if (key == SDLK_ESCAPE)
             return false;
+        if (key == SDLK_SPACE)
+            input.paused = !input.paused;
+        else if (key == SDLK_r)
+            input.reset = true;
+        else if (key == SDLK_e)
+            input.emitters = !input.emitters;
+        else if (key >= SDLK_1 && key <= SDLK_9)
+            input.colorIndex = key - SDLK_1;
+        updateTitle(window, input);
     }
+
+    input.prevMouseX = input.mouseX;
+    input.prevMouseY = input.mouseY;
+    input.mouseDown = SDL_GetMouseState(&input.mouseX, &input.mouseY)
+                    & SDL_BUTTON_LMASK;
     return true;
 }
 
-// One solver step per displayed frame, with colored dye fed in by the
-// orbiting emitters and slowly faded out. Vsync paces the loop
+// A new turbulent field from the next seed, with the dye and pressure
+// cleared
+void resetLive(FieldBuffers &buf, LiveBuffers &live, int gridSize,
+               float slope, unsigned long long seed)
+{
+    size_t bytes = (size_t)gridSize * gridSize * sizeof(float);
+    generateField(buf, gridSize, slope, seed);
+    normalizeVelocity(buf, gridSize);
+    cudaMemset(buf.d_pressure, 0, bytes);
+    cudaMemset(live.d_colors, 0, COLOR_CHANNELS * bytes);
+}
+
+// One live step: feed in dye and velocity from the orbiting emitters
+// (when on) and the mouse, then advect, project and fade
+void stepLive(FieldBuffers &buf, LiveBuffers &live, const LiveInput &input,
+              int gridSize, int iterations, int step, dim3 grid,
+              dim3 block)
+{
+    if (input.emitters)
+        for (int i = 0; i < NUM_EMITTERS; i++)
+            emit<<<grid, block>>>(live.d_colors, buf.d_vel, gridSize,
+                                  makeEmitter(i, step, gridSize));
+    if (input.mouseDown)
+        emit<<<grid, block>>>(live.d_colors, buf.d_vel, gridSize,
+                              makeMouseEmitter(input, gridSize));
+
+    advectColors(live, buf.d_vel, gridSize, grid, block);
+    advectVelocity(buf, gridSize, grid, block);
+    project(buf, gridSize, iterations, grid, block);
+    fadeColors(live, gridSize);
+}
+
+// One solver step per displayed frame, vsync paces the loop
 int runLive(int gridSize, float slope, unsigned long long seed,
             int iterations)
 {
@@ -1339,21 +1217,29 @@ int runLive(int gridSize, float slope, unsigned long long seed,
     dim3 block(BLOCK_DIM, BLOCK_DIM);
     dim3 grid((gridSize + BLOCK_DIM - 1) / BLOCK_DIM,
               (gridSize + BLOCK_DIM - 1) / BLOCK_DIM);
-    initSimulation(buf, gridSize, slope, seed, grid, block);
+    allocateBuffers(buf, gridSize);
     allocateLiveBuffers(live, gridSize);
+    resetLive(buf, live, gridSize, slope, seed);
 
-    // Start with no dye, the emitters fill the window in
-    cudaMemset(live.d_colors, 0,
-               COLOR_CHANNELS * (size_t)gridSize * gridSize * sizeof(float));
+    LiveInput input = {};
+    SDL_GetMouseState(&input.mouseX, &input.mouseY);
+    updateTitle(window, input);
+    printf("Live controls: drag with the left mouse button to stir in dye, "
+           "1-9 pick its color,\n"
+           "  E toggles the orbiting emitters, Space pauses, "
+           "R resets to a new field, Escape quits\n");
 
-    for (int frame = 0; handleEvents(); frame++) {
-        for (int i = 0; i < NUM_EMITTERS; i++)
-            emit<<<grid, block>>>(live.d_colors, buf.d_vel, gridSize,
-                                  makeEmitter(i, frame, gridSize));
-        advectColors(live, buf.d_vel, gridSize, grid, block);
-        advectVelocity(buf, gridSize, grid, block);
-        project(buf, gridSize, iterations, grid, block);
-        fadeColors(live, gridSize);
+    // The step count only advances while running, so the orbiting
+    // emitters pick up where they left off after a pause
+    int step = 0;
+    while (handleEvents(input, window)) {
+        if (input.reset) {
+            resetLive(buf, live, gridSize, slope, ++seed);
+            input.reset = false;
+        }
+        if (!input.paused)
+            stepLive(buf, live, input, gridSize, iterations, step++, grid,
+                     block);
         drawFrame(live, gridSize, renderer, texture);
     }
 
